@@ -36,6 +36,26 @@ has been seen; hard take-profit at +50%; stop-loss at −15%; time stop
 after 900 slots without +5%; early exit if post-entry sell flow overwhelms
 buy flow while underwater.
 
+## Dev-window tuning log
+
+Measured with the kit's local grader (process driver, worktree) in the
+session that produced v3; the final window is unseen, so these numbers are
+a sanity check on direction, not a forecast:
+
+| variant | net PnL (SOL) | coins | win rate |
+| --- | ---: | ---: | ---: |
+| late entry, 0.25–0.55 SOL stakes, slow exits | −1.148 | 45 | 17.8% |
+| tightened late entry | −1.069 | 44 | 13.6% |
+| fast exits, smaller stakes | −0.618 | 44 | 18.2% |
+| earlier entry (age ≥5, reserve 1–20) | −0.264 | 42 | 23.8% |
+| exit loosened (TP +50%, trailing 12%) | −0.112 | 42 | 28.6% |
+
+Rejected on the same window: entering even earlier (age ≥2, −0.348),
+demanding higher buy-share (≥68%, −0.221), capping momentum at +60%
+(−0.200), and tighter buy slippage (400 bps, −0.114). Guardrails (≥20
+round-trip coins, drawdown ≤50%) were met by every variant; the final
+variant's max drawdown was 1.8% with fees of about 0.087 SOL.
+
 ## License
 
 MIT (see LICENSE).
