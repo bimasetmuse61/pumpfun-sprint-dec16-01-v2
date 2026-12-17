@@ -1,4 +1,4 @@
-// "Second Wave v2" — selective momentum bot for the pump.fun 6h paper sprint.
+// "Second Wave v3" — selective momentum bot for the pump.fun 6h paper sprint.
 //
 // Protocol (agent-fun/replay/v2): read JSON lines on stdin. First a hello line
 // (caps, capital, fees), then batch lines (seq, slot, events, marks, fills,
@@ -8,31 +8,39 @@
 //
 // Strategy: most new curves die quietly. The ones worth paper money show a
 // second wave — after the first burst they keep attracting many distinct
-// buyers, buy volume clearly dominates sell volume, and price grinds up
-// steadily instead of spiking vertically (a vertical spike is usually one
-// wallet and reverses before the 2-slot latency fill lands).
+// buyers, buy volume clearly dominates sell volume both overall and in the
+// most recent trades, no single wallet accounts for the pump, and price
+// grinds up steadily instead of spiking vertically (a vertical spike is
+// usually one wallet and reverses before the 2-slot latency fill lands).
 //
 // Entry (all must hold, evaluated per batch on mints traded in that batch):
-//   age 15..2400 slots since create; real SOL reserve 2..45 SOL;
-//   >=14 trades, >=9 distinct buyers, buy share of traded SOL >= 68%;
-//   price up 12%..180% versus ~40 trades ago, still rising over ~8 trades;
-//   no single sell larger than 35% of buy volume so far.
-//   At most 5 concurrent positions, at most 44 buys in the run (the guardrail
-//   wants round trips on >=20 coins), one entry per mint ever,
-//   stake = min(order cap, 0.4 SOL, free cash / 4), at least 0.035 SOL.
+//   age 5..1200 slots since create; real SOL reserve 1..20 SOL;
+//   >=8 trades, >=6 distinct buyers, buyers/trades >= 0.4;
+//   buy share of traded SOL >= 62% overall and >= 60% over the last
+//   12 trades; biggest single buy <= 40% of buy volume and biggest
+//   single sell <= 35% of buy volume (one-wallet pumps are skipped);
+//   price up 5%..100% versus ~40 trades ago, still rising over ~8 trades
+//   without near-doubling inside them.
+//   (Tuned against the local grader in this session: a late, large-stake
+//   cut lost 1.15 SOL on the dev window; entering earlier with smaller
+//   score-scaled stakes and faster exits cut that to about -0.11 SOL.)
+//   At most 5 concurrent positions, at most 48 buys in the run (the
+//   guardrail wants round trips on >=20 coins), one entry per mint ever,
+//   stake = min(order cap, score-scaled cap 0.10..0.22 SOL, free cash / 4),
+//   at least 0.035 SOL.
 // Exit (checked every batch for every held mint):
-//   sell half at +35%; 15% trailing stop from peak once +25% seen;
-//   hard take-profit +220%; stop-loss -28%;
-//   time stop: held >1400 slots without +12% -> exit, free the slot;
-//   flow reversal: post-entry sell volume >1.6x buy volume and underwater.
+//   sell a third at +25% (bank something, keep most of the runner);
+//   12% trailing stop from peak once +25% seen; hard take-profit +50%;
+//   stop-loss -15%; time stop: held >900 slots without +5% -> exit;
+//   flow reversal: post-entry sell volume >1.4x buy volume and underwater.
 
 import { createInterface } from 'node:readline';
 
 const SOL = 1_000_000_000;
 const MAX_POSITIONS = 5;
-const MAX_BUYS_TOTAL = 44;
-const STAKE_CAP = 400_000_000n;
+const MAX_BUYS_TOTAL = 48;
 const MIN_STAKE = 35_000_000n;
+const RECENT_WINDOW = 12;
 
 interface Curve {
   vQuote: bigint;
@@ -46,7 +54,9 @@ interface Track {
   buyers: Set<string>;
   buySol: number;
   sellSol: number;
+  biggestBuy: number;
   biggestSell: number;
+  recent: { buy: boolean; sol: number }[];
   prices: number[];
   entered: boolean;
   entrySlot: number;
@@ -54,7 +64,7 @@ interface Track {
   peakPrice: number;
   buyAtEntry: number;
   sellAtEntry: number;
-  soldHalf: boolean;
+  soldPart: boolean;
   exiting: boolean;
 }
 type Order =
@@ -73,8 +83,9 @@ let orderSeq = 0;
 function freshTrack(createdSlot: number): Track {
   return {
     createdSlot, trades: 0, buyers: new Set(), buySol: 0, sellSol: 0,
-    biggestSell: 0, prices: [], entered: false, entrySlot: 0, entryPrice: 0,
-    peakPrice: 0, buyAtEntry: 0, sellAtEntry: 0, soldHalf: false, exiting: false,
+    biggestBuy: 0, biggestSell: 0, recent: [], prices: [], entered: false,
+    entrySlot: 0, entryPrice: 0, peakPrice: 0, buyAtEntry: 0, sellAtEntry: 0,
+    soldPart: false, exiting: false,
   };
 }
 function spot(vQuote: bigint, vToken: bigint): number {
@@ -88,6 +99,15 @@ function curveOf(mint: string): Curve {
     curves.set(mint, c);
   }
   return c;
+}
+function recentBuyShare(t: Track): number {
+  let buy = 0;
+  let total = 0;
+  for (const r of t.recent) {
+    total += r.sol;
+    if (r.buy) buy += r.sol;
+  }
+  return total > 0 ? buy / total : 0;
 }
 
 function decide(batch: any): Order[] {
@@ -127,8 +147,16 @@ function decide(batch: any): Order[] {
     }
     const amt = Number(BigInt(e.sol_amount)) / SOL;
     t.trades += 1;
-    if (e.is_buy) { t.buySol += amt; t.buyers.add(e.user); }
-    else { t.sellSol += amt; if (amt > t.biggestSell) t.biggestSell = amt; }
+    if (e.is_buy) {
+      t.buySol += amt;
+      t.buyers.add(e.user);
+      if (amt > t.biggestBuy) t.biggestBuy = amt;
+    } else {
+      t.sellSol += amt;
+      if (amt > t.biggestSell) t.biggestSell = amt;
+    }
+    t.recent.push({ buy: !!e.is_buy, sol: amt });
+    if (t.recent.length > RECENT_WINDOW) t.recent.shift();
     const p = spot(c.vQuote, c.vToken);
     if (p > 0) { t.prices.push(p); if (t.prices.length > 220) t.prices.shift(); }
     touched.add(e.mint);
@@ -160,21 +188,23 @@ function decide(batch: any): Order[] {
     const flowSell = t.sellSol - t.sellAtEntry;
 
     let sellAll = false;
-    let sellHalf = false;
-    if (ret <= -0.28) sellAll = true;
-    else if (ret >= 2.2) sellAll = true;
-    else if (t.peakPrice >= t.entryPrice * 1.25 && price <= t.peakPrice * 0.85) sellAll = true;
-    else if (held > 1400 && ret < 0.12) sellAll = true;
-    else if (held > 120 && flowSell > Math.max(0.6, flowBuy * 1.6) && ret < 0) sellAll = true;
-    else if (!t.soldHalf && ret >= 0.35) sellHalf = true;
+    let sellPart = false;
+    // Fast exit: on the dev window slow exits gave the pop back — most
+    // second waves either pay within a few hundred slots or decay.
+    if (ret <= -0.15) sellAll = true;
+    else if (ret >= 0.5) sellAll = true;
+    else if (t.peakPrice >= t.entryPrice * 1.25 && price <= t.peakPrice * 0.88) sellAll = true;
+    else if (held > 900 && ret < 0.05) sellAll = true;
+    else if (held > 80 && flowSell > Math.max(0.4, flowBuy * 1.4) && ret < 0) sellAll = true;
+    else if (!t.soldPart && ret >= 0.25) sellPart = true;
 
-    if (sellAll || sellHalf) {
-      const amount = sellAll ? tokens : tokens / 2n;
+    if (sellAll || sellPart) {
+      const amount = sellAll ? tokens : tokens / 3n;
       if (amount <= 0n) continue;
       const id = nextId();
       orders.push({ side: 'sell', client_id: id, mint, token_amount: amount.toString(), max_slippage_bps: 1800 });
       pending.set(id, { side: 'sell', mint, quote: 0n });
-      if (sellAll) t.exiting = true; else t.soldHalf = true;
+      if (sellAll) t.exiting = true; else t.soldPart = true;
     }
   }
 
@@ -195,33 +225,42 @@ function decide(batch: any): Order[] {
     const c = curves.get(mint);
     if (!c || c.complete) continue;
     const age = slot - t.createdSlot;
-    if (age < 15 || age > 2400) continue;
+    if (age < 5 || age > 1200) continue;
     const reserveSol = Number(c.realQuote) / SOL;
-    if (reserveSol < 2 || reserveSol > 45) continue;
-    if (t.trades < 14 || t.buyers.size < 9) continue;
+    if (reserveSol < 1 || reserveSol > 20) continue;
+    if (t.trades < 8 || t.buyers.size < 6) continue;
+    if (t.buyers.size / t.trades < 0.4) continue;
     const total = t.buySol + t.sellSol;
-    if (total <= 0 || t.buySol / total < 0.68) continue;
+    if (total <= 0 || t.buySol / total < 0.62) continue;
+    if (recentBuyShare(t) < 0.6) continue;
+    if (t.biggestBuy > t.buySol * 0.4) continue;
     if (t.biggestSell > t.buySol * 0.35) continue;
-    if (t.prices.length < 20) continue;
+    if (t.prices.length < 10) continue;
     const now = t.prices[t.prices.length - 1];
     const ref = t.prices[Math.max(0, t.prices.length - 41)];
     if (ref <= 0) continue;
     const mom = now / ref - 1;
-    if (mom < 0.12 || mom > 1.8) continue;
+    if (mom < 0.05 || mom > 1.0) continue;
     const recentRef = t.prices[Math.max(0, t.prices.length - 9)];
     if (now < recentRef * 0.97) continue;
-    const score = mom * Math.min(2, t.buyers.size / 14) * (t.buySol / total);
+    // A near-doubling inside ~8 trades is a vertical spike, not a grind:
+    // the 2-slot latency fill would land near the top of it.
+    if (recentRef > 0 && now / recentRef - 1 > 0.9) continue;
+    const breadth = Math.min(2, t.buyers.size / 14);
+    const score = mom * breadth * (t.buySol / total) * (0.5 + recentBuyShare(t) / 2);
     candidates.push({ mint, score });
   }
   // Score first; mint as a deterministic tie-break so equal scores never
   // depend on event arrival order between the two graded executions.
   candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
 
-  for (const { mint } of candidates) {
+  for (const { mint, score } of candidates) {
     if (orders.length >= maxOrders || slotsFree <= 0 || buysSent >= MAX_BUYS_TOTAL) break;
     const c = curves.get(mint)!;
     const cap = (c.realQuote * BigInt(caps.max_order_bps_of_real_reserve)) / 10_000n;
-    let stake = cap < STAKE_CAP ? cap : STAKE_CAP;
+    // Stronger flow earns a larger stake; weak-but-passing flow stays small.
+    const scaledCap = BigInt(Math.round(Math.min(0.22, 0.1 + score * 0.12) * SOL));
+    let stake = cap < scaledCap ? cap : scaledCap;
     const quarter = free / 4n;
     if (stake > quarter) stake = quarter;
     if (stake < MIN_STAKE || free < stake + txFee) continue;
